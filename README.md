@@ -42,6 +42,7 @@ npm.cmd run build
 2. In Render Dashboard, create a **Blueprint** from the repository (uses `render.yaml`) or create the 3 resources manually (`shri-chidambara-bank-db`, `shri-chidambara-bank-api`, `shri-chidambara-bank-frontend`).
    - *Note*: Render Free PostgreSQL instances expire after 30 days; upgrade to a paid plan before storing real banking data.
 3. Set `CORS_ORIGIN` on `shri-chidambara-bank-api` to your deployed frontend URL, and `VITE_API_BASE_URL` on `shri-chidambara-bank-frontend` to `https://<backend-service>.onrender.com/api` (then trigger a frontend rebuild).
+   - The Blueprint enables TLS for the private PostgreSQL connection. Render's internal PostgreSQL certificate is self-signed, so certificate verification is disabled for that private endpoint; do not expose this database URL outside Render.
 4. **Database Migration Procedure** (run once against the target Render PostgreSQL instance using its External Database URL from a secure shell):
    1. Verify the target database and take a backup if existing data is present.
    2. Apply base schema (only on a fresh database): `psql "$RENDER_EXTERNAL_DATABASE_URL" -f db/schema.sql`
