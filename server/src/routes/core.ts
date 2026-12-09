@@ -167,13 +167,20 @@ coreRouter.post(
       joint_holder_name,
       opening_balance,
     } = req.body;
+    if (!member_id || !['savings', 'current', 'fd', 'rd', 'pigmy'].includes(type)) {
+      throw new HttpError('Valid member_id and account type are required');
+    }
+    const rawOpening = opening_balance === undefined || opening_balance === '' ? 0 : Number(opening_balance);
+    if (!Number.isFinite(rawOpening) || rawOpening < 0) {
+      throw new HttpError('Opening balance must be a valid non-negative number');
+    }
     const rate = Number(interest_rate) || (type === 'fd' ? 7.5 : type === 'rd' ? 7.0 : 4.0);
     const tenure = tenure_months ? Number(tenure_months) : null;
     const matDate =
       tenure && ['fd', 'rd'].includes(type)
         ? new Date(Date.now() + tenure * 30 * 86400000).toISOString().slice(0, 10)
         : null;
-    const bal = Math.max(0, Math.round(Number(opening_balance || 0) * 100));
+    const bal = Math.round(rawOpening * 100);
     const r = await pool.query(
       `INSERT INTO accounts(member_id,type,balance,interest_rate,tenure_months,maturity_date,joint_holder_name,branch_id)
        VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
@@ -274,9 +281,10 @@ coreRouter.post(
   wrap(async (req, res) => {
     const u = me(req);
     const { account_id, type, description } = req.body;
-    const amount = Math.round(Number(req.body.amount) * 100);
-    if (!(amount > 0) || !['deposit', 'withdrawal'].includes(type)) {
-      throw new HttpError('Enter a valid amount and type');
+    const rawAmount = Number(req.body.amount);
+    const amount = Number.isFinite(rawAmount) ? Math.round(rawAmount * 100) : NaN;
+    if (!account_id || !Number.isSafeInteger(amount) || !(amount > 0) || !['deposit', 'withdrawal'].includes(type)) {
+      throw new HttpError('Enter a valid account, amount, and type');
     }
     if (amount > 50000000) {
       throw new HttpError('Single teller transaction limit (₹5,00,000) exceeded');
@@ -318,11 +326,26 @@ coreRouter.post(
       if (!t) throw new HttpError('Transaction not found', 404);
       if (d === 'reverse') {
         if (t.status !== 'posted') throw new HttpError('Only posted transactions can be reversed');
+        const acct = (
+          await c.query('SELECT balance FROM accounts WHERE id=$1 FOR UPDATE', [t.account_id])
+        ).rows[0];
+        if (!acct) throw new HttpError('Account not found', 404);
         const revDelta = t.type === 'deposit' ? -t.amount : t.amount;
+        if (acct.balance + revDelta < 0) {
+          throw new HttpError('Insufficient account balance to reverse deposit');
+        }
         await c.query('UPDATE accounts SET balance=balance+$1 WHERE id=$2', [
           revDelta,
           t.account_id,
         ]);
+        await c.query(
+          `UPDATE chart_of_accounts SET balance=balance+$1 WHERE code=$2`,
+          [revDelta, '1001']
+        );
+        await c.query(
+          `UPDATE chart_of_accounts SET balance=balance+$1 WHERE code=$2`,
+          [revDelta, '2001']
+        );
         await c.query('UPDATE transactions SET status=\'rejected\' WHERE id=$1', [
           t.id,
         ]);
@@ -443,22 +466,32 @@ coreRouter.post(
   wrap(async (req, res) => {
     const u = me(req);
     const act = req.params.decision;
+    if (!['approve', 'reject', 'disburse', 'npa'].includes(act)) {
+      throw new HttpError('Bad decision');
+    }
+    if (act === 'disburse') {
+      const c = await pool.connect();
+      try {
+        await c.query('BEGIN');
+        const l = (await c.query('SELECT * FROM loans WHERE id=$1 FOR UPDATE', [req.params.id])).rows[0];
+        if (!l) throw new HttpError('Loan not found', 404);
+        if (l.status !== 'sanctioned') throw new HttpError('Loan must be sanctioned first');
+        if (l.disbursed_at) throw new HttpError('Loan has already been disbursed');
+        await c.query('UPDATE loans SET disbursed_at=now() WHERE id=$1', [l.id]);
+        await c.query('UPDATE chart_of_accounts SET balance=balance+$1 WHERE code=\'1101\'', [l.principal]);
+        await audit(c, u.id, 'disburse', 'loan', l.id);
+        await c.query('COMMIT');
+        return res.json({ ok: true });
+      } catch (err) {
+        await c.query('ROLLBACK');
+        throw err;
+      } finally {
+        c.release();
+      }
+    }
     const l = (await pool.query('SELECT * FROM loans WHERE id=$1', [req.params.id]))
       .rows[0];
     if (!l) throw new HttpError('Loan not found', 404);
-    if (act === 'disburse') {
-      if (l.status !== 'sanctioned') throw new HttpError('Loan must be sanctioned first');
-      await pool.query(
-        'UPDATE loans SET disbursed_at=COALESCE(disbursed_at, now()) WHERE id=$1',
-        [l.id]
-      );
-      await pool.query(
-        'UPDATE chart_of_accounts SET balance=balance+$1 WHERE code=\'1101\'',
-        [l.principal]
-      );
-      await audit(pool, u.id, 'disburse', 'loan', l.id);
-      return res.json({ ok: true });
-    }
     if (act === 'npa') {
       const next = l.npa_status === 'npa' ? 'standard' : 'npa';
       await pool.query('UPDATE loans SET npa_status=$1 WHERE id=$2', [next, l.id]);

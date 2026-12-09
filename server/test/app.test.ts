@@ -248,6 +248,81 @@ test('health, readiness, authentication, logout, and RBAC integration', async (t
         });
         assert.equal(res.status, 200);
       }
+
+      // Cashier cannot export reports; accountant can, with CSV formula neutralization
+      const cashierExport = await fetch(`${base}/api/reports/export/members`, {
+        headers: { Authorization: `Bearer ${tokenFor('cashier')}` },
+      });
+      assert.equal(cashierExport.status, 403);
+
+      const badExport = await fetch(`${base}/api/reports/export/unknown`, {
+        headers: { Authorization: `Bearer ${tokenFor('accountant')}` },
+      });
+      assert.equal(badExport.status, 400);
+
+      (pool as any).query = async (sql: string, params?: any[]) => {
+        if (sql.includes('FROM members ORDER BY created_at DESC')) {
+          return {
+            rows: [{ member_number: 'M1001', name: '=CMD()', phone: '9999999999', email: '', kyc_status: 'verified', status: 'active', created_at: '2026-01-01' }],
+          };
+        }
+        return originalQuery(sql, params).catch(() => ({ rows: [] }));
+      };
+      const okExport = await fetch(`${base}/api/reports/export/members`, {
+        headers: { Authorization: `Bearer ${tokenFor('accountant')}` },
+      });
+      assert.equal(okExport.status, 200);
+      const csvText = await okExport.text();
+      assert.ok(csvText.includes(`"'=CMD()"`), 'CSV formula prefix should be neutralized');
+    });
+
+    await t.test('financial integrity and validation guards', async () => {
+      const tokenFor = (role: string) =>
+        jwt.sign(
+          { id: `user-${role}`, role, branch_id: 'branch-ho', name: role },
+          process.env.JWT_SECRET!,
+          { expiresIn: '15m' }
+        );
+
+      const badAccount = await fetch(`${base}/api/accounts`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tokenFor('admin')}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ member_id: 'm1', type: 'crypto', opening_balance: -10 }),
+      });
+      assert.equal(badAccount.status, 400);
+
+      const badLoanDecision = await fetch(`${base}/api/loans/loan-1/invalid_action`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${tokenFor('manager')}` },
+      });
+      assert.equal(badLoanDecision.status, 400);
+      assert.equal((await badLoanDecision.json()).error, 'Bad decision');
+
+      const originalConnect = pool.connect.bind(pool);
+      (pool as any).connect = async () => ({
+        query: async (sql: string) => {
+          if (sql.includes('FROM loans WHERE id=$1 FOR UPDATE')) {
+            return {
+              rows: [{ id: 'loan-1', status: 'sanctioned', disbursed_at: '2026-01-01T00:00:00Z', principal: 100000 }],
+            };
+          }
+          return { rows: [] };
+        },
+        release: () => {},
+      });
+      try {
+        const doubleDisburse = await fetch(`${base}/api/loans/loan-1/disburse`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${tokenFor('manager')}` },
+        });
+        assert.equal(doubleDisburse.status, 400);
+        assert.equal((await doubleDisburse.json()).error, 'Loan has already been disbursed');
+      } finally {
+        (pool as any).connect = originalConnect;
+      }
     });
 
     await t.test('real PostgreSQL invalid credential check returns sanitized 28P01 status', async () => {

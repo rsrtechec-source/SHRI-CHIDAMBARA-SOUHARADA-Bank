@@ -86,11 +86,16 @@ operationsRouter.post(
   '/hr/leaves/:id/:decision',
   auth('admin', 'manager'),
   wrap(async (req, res) => {
-    const status = req.params.decision === 'approve' ? 'approved' : 'rejected';
+    const decision = req.params.decision;
+    if (!['approve', 'reject'].includes(decision)) {
+      throw new HttpError('Invalid leave decision');
+    }
+    const status = decision === 'approve' ? 'approved' : 'rejected';
     const r = await pool.query(
       'UPDATE leave_requests SET status=$1 WHERE id=$2 RETURNING *',
       [status, req.params.id]
     );
+    if (!r.rows.length) throw new HttpError('Leave request not found', 404);
     res.json(r.rows[0]);
   })
 );
@@ -120,9 +125,12 @@ operationsRouter.get(
 
 operationsRouter.get(
   '/reports/export/:kind',
-  auth(),
+  auth('accountant', 'manager', 'admin', 'auditor', 'officer'),
   wrap(async (req, res) => {
     const kind = req.params.kind;
+    if (!['members', 'accounts', 'loans', 'transactions'].includes(kind)) {
+      throw new HttpError('Unsupported export type');
+    }
     let rows: any[] = [];
     if (kind === 'members') {
       rows = (
@@ -149,17 +157,20 @@ operationsRouter.get(
         )
       ).rows;
     }
+    const safeCell = (val: unknown) => {
+      const str = String(val ?? '');
+      const neutralized = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+      return JSON.stringify(neutralized);
+    };
     const headers = rows.length ? Object.keys(rows[0]) : ['empty'];
     const csv = [
       headers.join(','),
-      ...rows.map((r) =>
-        headers.map((h) => JSON.stringify(r[h] ?? '')).join(',')
-      ),
+      ...rows.map((r) => headers.map((h) => safeCell(r[h])).join(',')),
     ].join('\n');
     res.setHeader('Content-Type', 'text/csv');
     res.setHeader(
       'Content-Disposition',
-      `attachment; filename="coopsphere-${kind}.csv"`
+      `attachment; filename="shri-chidambara-bank-${kind}.csv"`
     );
     res.send(csv);
   })
