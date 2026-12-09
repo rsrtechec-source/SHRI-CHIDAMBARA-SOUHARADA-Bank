@@ -10,7 +10,7 @@ services:
     plan: free
     branch: main
     rootDir: server
-    buildCommand: npm ci && npm run build
+    buildCommand: npm ci --include=dev && npm run build
     startCommand: npm start
     healthCheckPath: /api/health
     envVars:
@@ -30,7 +30,7 @@ services:
     runtime: static
     branch: main
     rootDir: client
-    buildCommand: npm ci && npm run build
+    buildCommand: npm ci --include=dev && npm run build
     staticPublishPath: dist
     routes:
       - type: rewrite
